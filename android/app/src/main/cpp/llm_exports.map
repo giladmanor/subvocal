@@ -1,0 +1,7 @@
+/* libsubvocal_llm.so exports only the JNI functions. All the ggml and llama symbols are local. */
+{
+  global:
+    Java_ai_subvocal_app_LlmLib_*;
+  local:
+    *;
+};
