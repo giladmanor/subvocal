@@ -19,6 +19,9 @@ See [BRIEF.md](BRIEF.md) for the full project brief, the models to test, and the
 | `prompts/probe.tsv` | 44 diagnostic words that find the problem sounds of a speaker, with hand-written niqqud. |
 | `prompts/niqqud-fixes.tsv` | Corrections to the automatic niqqud of the sentences. |
 | `subvocal/` | Python scripts: phonemize, coverage, record, transcribe, diagnose, select. |
+| `android/` | The Android app, version 1 (Kotlin, whisper.cpp): push to talk, transcription, and Hebrew TTS on the phone. |
+| `docs/android/` | The design plan of the Android app (`plan.md`) and the scope, build, deploy, and test of version 1 (`v1.md`). |
+| `docs/android/v3.md` | The training screen ("אימון") of the Android app: the phone records cards, and `android/tools/pull_recordings.sh` makes sessions for training. |
 
 ## Setup
 
