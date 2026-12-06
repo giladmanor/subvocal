@@ -19,6 +19,15 @@ The result is in data/models/<speaker>/<run>/: run.json, adapter/, ct2/.
 Usage:
     python -m subvocal.train --speaker dana
     python -m subvocal.train --speaker dana --epochs 8 --lr 0.0003 --rank 16 --with-words
+    python -m subvocal.train --speaker dana --with-words --short-window --no-measure
+
+With --short-window, the training cuts the encoder input to the short window of
+subvocal/short_window.py, with a random margin. A share of the clips (--full-share) keeps the
+full 30-second window. The validation loss uses the exact rule of the Android app. Then the app
+can use the short window for the final transcript (see docs/android/short-window.md).
+With --ffn, the LoRA adapters also go on the feed-forward layers (fc1, fc2).
+With --no-measure, the script does not convert to CTranslate2 and does not measure the run.
+Use python -m subvocal.export_ggml and python -m subvocal.eval_ggml after it.
 
 The script prints progress lines that start with "@@" (JSON) for the app.
 """
@@ -45,6 +54,7 @@ from .testset import test_ids
 
 
 SILENCE = 0.02  # peak level (full scale = 1). A clip below it has no speech.
+SHORT_TRAIN_MARGIN = (32, 160)  # --short-window: the random margin (encoder positions) in the training
 
 
 def progress(stage: str, done: int = 0, total: int = 0, **extra) -> None:
@@ -168,7 +178,9 @@ def evaluate(model_path: str, examples: list[dict], label: str) -> dict:
 # ---------------------------------------------------------------- training
 
 
-def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_words: bool) -> Path:
+def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_words: bool,
+          short_window: bool = False, full_share: float = 0.2, ffn: bool = False,
+          sessions: list[str] | None = None, measure_run: bool = True) -> Path:
     import torch
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
     from transformers import WhisperForConditionalGeneration, WhisperProcessor
@@ -176,7 +188,7 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
     from .transcribe import read_wav
 
     base = settings.base()
-    sessions = selected(speaker)
+    sessions = sessions or selected(speaker)
     if not sessions:
         raise SystemExit(f"select the sessions of the speaker {speaker} on the training screen (or use --sessions)")
     data = collect(speaker, with_words, sessions)
@@ -185,10 +197,20 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
         raise SystemExit(f"no training data for the speaker {speaker}")
     run = settings.MODELS / speaker / datetime.now().strftime("%Y-%m-%d-%H%M%S")
     run.mkdir(parents=True)
+    targets = ["q_proj", "k_proj", "v_proj", "out_proj"] + (["fc1", "fc2"] if ffn else [])
+    params = {"epochs": epochs, "lr": lr, "rank": rank, "batch": batch,
+              "with_words": with_words, "method": "LoRA (encoder + decoder)"}
+    if ffn:
+        params["target_modules"] = targets
+    if short_window:
+        from . import short_window as sw
+
+        sw.patch_encoder()
+        params["short_window"] = {**sw.rule(), "full_share": full_share,
+                                  "train_margin": list(SHORT_TRAIN_MARGIN)}
     info = {
         "speaker": speaker, "created": datetime.now().isoformat(timespec="seconds"), "state": "training",
-        "base": base["label"], "params": {"epochs": epochs, "lr": lr, "rank": rank, "batch": batch,
-                                          "with_words": with_words, "method": "LoRA (encoder + decoder)"},
+        "base": base["label"], "params": params,
         "data": {"sessions": sessions, "train_clips": len(train_set), "val_clips": len(val_set), "test_clips": len(data["test"]),
                  "train_minutes": round(sum(x["seconds"] for x in train_set) / 60, 2)},
     }
@@ -204,7 +226,7 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
     model.enable_input_require_grads()  # needed by gradient checkpointing with frozen weights
     model = get_peft_model(model, LoraConfig(
         r=rank, lora_alpha=2 * rank, lora_dropout=0.05, bias="none",
-        target_modules=["q_proj", "k_proj", "v_proj", "out_proj"]))
+        target_modules=targets))
     model.to(device)
 
     def encode(examples, stage):
@@ -212,19 +234,35 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
         for i, ex in enumerate(examples):
             feats = proc.feature_extractor(read_wav(Path(ex["path"])), sampling_rate=16000,
                                            return_tensors="pt").input_features[0]
-            out.append((feats, proc.tokenizer(ex["text"]).input_ids))
+            out.append((feats, proc.tokenizer(ex["text"]).input_ids, round(ex["seconds"] * 16000)))
             progress(stage, i + 1, len(examples))
         return out
 
     train_enc, val_enc = encode(train_set, "features"), encode(val_set, "features:val")
     start_id = model.config.decoder_start_token_id
 
-    def batches(items, size):
+    win_rng = random.Random(1)  # a separate generator: the order of the clips stays the same
+
+    def window(n_samples: int, train_mode: bool) -> int:
+        """The encoder window of one clip (1500 = the full window)."""
+        if not short_window:
+            return sw_full
+        if not train_mode:
+            return sw.audio_ctx(n_samples)
+        if win_rng.random() < full_share:
+            return sw_full
+        return sw.audio_ctx(n_samples, margin=win_rng.randint(*SHORT_TRAIN_MARGIN))
+
+    sw_full = 1500
+
+    def batches(items, size, train_mode=False):
         for i in range(0, len(items), size):
             chunk = items[i:i + size]
-            feats = torch.stack([f for f, _ in chunk]).to(device)
-            labels = torch.full((len(chunk), max(len(l) for _, l in chunk)), -100, dtype=torch.long)
-            for j, (_, l) in enumerate(chunk):
+            # Clips in one batch must have the same window. The training uses batches of one clip.
+            ctx = window(chunk[0][2], train_mode)
+            feats = torch.stack([f[..., :2 * ctx] for f, _, _ in chunk]).to(device)
+            labels = torch.full((len(chunk), max(len(l) for _, l, _ in chunk)), -100, dtype=torch.long)
+            for j, (_, l, _) in enumerate(chunk):
                 labels[j, :len(l)] = torch.tensor(l)
             if (labels[:, 0] == start_id).all():  # the model adds the start token itself
                 labels = labels[:, 1:]
@@ -258,7 +296,7 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
         for i in range(0, len(order), batch):
             group = order[i:i + batch]
             step_loss = 0.0
-            for f, l in batches(group, 1):
+            for f, l in batches(group, 1, train_mode=True):
                 loss = model(input_features=f, labels=l).loss / len(group)
                 loss.backward()
                 step_loss += loss.item()
@@ -285,6 +323,12 @@ def train(speaker: str, epochs: int, lr: float, rank: int, batch: int, with_word
                              else h["train_loss"])["epoch"]
     set_peft_model_state_dict(model, best_state)
     (run / "run.json").write_text(json.dumps(info, ensure_ascii=False, indent=1))  # keep the history if a later step fails
+    if not measure_run:
+        model.save_pretrained(run / "adapter")
+        info["state"] = "trained"
+        (run / "run.json").write_text(json.dumps(info, ensure_ascii=False, indent=1))
+        progress("done", 1, 1, run=run.name)
+        return run
 
     progress("convert", 0, 1, message="merging and converting to CTranslate2")
     model.save_pretrained(run / "adapter")
@@ -335,6 +379,13 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=cfg["batch"])
     ap.add_argument("--with-words", action="store_true", default=cfg["with_words"])
     ap.add_argument("--sessions", help="the session names, with commas between them (saved in the settings)")
+    ap.add_argument("--short-window", action="store_true",
+                    help="train for the short encoder window of the Android app (subvocal/short_window.py)")
+    ap.add_argument("--full-share", type=float, default=0.2,
+                    help="with --short-window: the share of the clips that keep the full window (default: 0.2)")
+    ap.add_argument("--ffn", action="store_true", help="also put LoRA adapters on fc1 and fc2")
+    ap.add_argument("--no-measure", action="store_true",
+                    help="do not convert to CTranslate2 and do not measure (use subvocal.eval_ggml)")
     a = ap.parse_args()
     if a.sessions:
         settings.save({"sessions": {**settings.load()["sessions"], a.speaker: a.sessions.split(",")}})
@@ -348,8 +399,13 @@ def main() -> None:
             WhisperFeatureExtractor.from_pretrained(base_hf).to_json_file(str(ct2 / "preprocessor_config.json"))
         run = measure(run)
     else:
-        run = train(a.speaker, a.epochs, a.lr, a.rank, a.batch, a.with_words)
+        run = train(a.speaker, a.epochs, a.lr, a.rank, a.batch, a.with_words,
+                    short_window=a.short_window, full_share=a.full_share, ffn=a.ffn,
+                    measure_run=not a.no_measure)
     info = json.loads((run / "run.json").read_text())
+    if "eval" not in info:
+        print(f"Run: {run} (not measured)")
+        return
     for split, r in info["eval"].items():
         b, t = r["base"], r["tuned"]
         print(f"{split}: n={b['n']}  WER {b['wer']} -> {t['wer']}  CER {b['cer']} -> {t['cer']}")

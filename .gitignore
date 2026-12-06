@@ -21,3 +21,26 @@ checkpoints/
 # Python packaging
 *.egg-info/
 build/
+
+# Android app (android/)
+.gradle/
+local.properties
+android/**/build/
+android/app/.cxx/
+.cxx/
+.kotlin/
+.idea/
+*.iml
+android/third_party/
+*.apk
+*.aab
+*.ggml
+ggml-*.bin
+*.gguf
+*.onnx
+*.jks
+*.keystore
+
+# Personal instructions for Claude Code
+CLAUDE.local.md
+.claude/settings.local.json
